@@ -362,7 +362,14 @@ func (r *NamespaceScopeReconciler) UpdateConfigMap(ctx context.Context, instance
 		return err
 	}
 
-	if err := r.Client.Get(ctx, cmKey, cm); err != nil {
+	err = r.Client.Get(ctx, cmKey, cm)
+	if errors.IsNotFound(err) {
+		// The cache only contains ConfigMaps with the NamespaceScopeLabel, so a ConfigMap
+		// without the label is invisible to r.Client. Fall back to the API server to avoid
+		// trying to create a ConfigMap that already exists.
+		err = r.Reader.Get(ctx, cmKey, cm)
+	}
+	if err != nil {
 		if errors.IsNotFound(err) {
 			cm.SetName(cmName)
 			cm.SetNamespace(cmNamespace)
@@ -388,10 +395,23 @@ func (r *NamespaceScopeReconciler) UpdateConfigMap(ctx context.Context, instance
 	// Get owner uids
 	ownerRefUIDs := util.GetOwnerReferenceUIDs(cm.GetOwnerReferences())
 
-	if util.CheckListDifference(validatedMembers, strings.Split(cm.Data["namespaces"], ",")) || !util.UIDContains(ownerRefUIDs, instance.UID) {
+	labelMissing := cm.GetLabels()[constant.NamespaceScopeLabel] != "true"
+
+	if util.CheckListDifference(validatedMembers, strings.Split(cm.Data["namespaces"], ",")) || !util.UIDContains(ownerRefUIDs, instance.UID) || labelMissing {
 		restartpod := util.CheckListDifference(validatedMembers, strings.Split(cm.Data["namespaces"], ","))
 		if restartpod {
+			if cm.Data == nil {
+				cm.Data = map[string]string{}
+			}
 			cm.Data["namespaces"] = strings.Join(validatedMembers, ",")
+		}
+		if labelMissing {
+			labels := cm.GetLabels()
+			if labels == nil {
+				labels = map[string]string{}
+			}
+			labels[constant.NamespaceScopeLabel] = "true"
+			cm.SetLabels(labels)
 		}
 
 		if err := controllerutil.SetOwnerReference(instance, cm, r.Scheme); err != nil {
